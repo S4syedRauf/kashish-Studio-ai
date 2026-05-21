@@ -1,0 +1,487 @@
+/* NVIDIA Image Studio — frontend
+ * Talks to: GET /api/models, POST /api/generate
+ * Persists to localStorage:
+ *   nis:apiKey      string
+ *   nis:prompts     [{ id, text, createdAt }]
+ *   nis:history     [{ id, prompt, dataUrl, model, mode, size, seed, createdAt }]
+ *   nis:lastModel   string
+ *   nis:theme       "light" | "auto"
+ */
+
+const LS = {
+  KEY:        "nis:apiKey",
+  PROMPTS:    "nis:prompts",
+  HISTORY:    "nis:history",
+  LAST_MODEL: "nis:lastModel",
+  THEME:      "nis:theme",
+};
+const HISTORY_LIMIT = 30;
+
+const $  = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+const uid = () => Math.random().toString(36).slice(2, 10);
+
+const state = {
+  models: [],       // from /api/models
+  serverHasKey: false,
+  model: null,      // current selected ModelDef
+  mode: "edit",     // "edit" | "generate"  (default = edit, as requested)
+  refs: [],         // [{ id, dataUrl, name }]
+  lastResult: null, // dataUrl
+};
+
+init().catch(console.error);
+
+async function init() {
+  applyTheme(localStorage.getItem(LS.THEME) || "light");
+
+  // 1. Fetch model list (and detect server key)
+  const r = await fetch("/api/models").then(r => r.json());
+  state.models = r.models || [];
+  state.serverHasKey = !!r.serverHasKey;
+
+  populateModelPicker();
+
+  // 2. Restore key
+  $("#apiKey").value = localStorage.getItem(LS.KEY) || "";
+  if (state.serverHasKey) {
+    $("#keyHint").innerHTML = "✅ The server has a key configured. You can leave this blank.";
+    $("#apiKey").placeholder = "(server key in use)";
+  }
+  $("#apiKey").addEventListener("input", e => localStorage.setItem(LS.KEY, e.target.value.trim()));
+  $("#toggleKey").addEventListener("click", () => {
+    const el = $("#apiKey"); el.type = el.type === "password" ? "text" : "password";
+  });
+
+  // 3. Mode tabs
+  $$("#modeTabs .seg-btn").forEach(b => b.addEventListener("click", () => setMode(b.dataset.mode)));
+  // start in default mode (edit), adjusted for the picked model
+  setMode("edit");
+
+  // 4. Model select
+  $("#modelSelect").addEventListener("change", e => selectModel(e.target.value, /*userInitiated*/ true));
+
+  // 5. Reference images
+  setupDropzone();
+
+  // 6. Steps live label
+  $("#steps").addEventListener("input", e => $("#stepsVal").textContent = e.target.value);
+
+  // 7. Random seed / save prompt / run
+  $("#randomSeed").addEventListener("click", () => $("#seed").value = Math.floor(Math.random() * 1e9));
+  $("#savePromptBtn").addEventListener("click", savePrompt);
+  $("#runBtn").addEventListener("click", run);
+  document.addEventListener("keydown", e => {
+    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") { e.preventDefault(); run(); }
+  });
+
+  // 8. Drawer
+  $("#openSettings").addEventListener("click", () => openDrawer("settings"));
+  $("#openLibrary").addEventListener("click",  () => openDrawer("prompts"));
+  $$("[data-close]").forEach(el => el.addEventListener("click", closeDrawer));
+  $$("#drawerTabs .seg-btn").forEach(b => b.addEventListener("click", () => showDrawerTab(b.dataset.tab)));
+  $("#promptSearch").addEventListener("input", renderPrompts);
+  $("#clearHistory").addEventListener("click", () => {
+    if (!confirm("Clear all history?")) return;
+    localStorage.setItem(LS.HISTORY, "[]");
+    renderHistory();
+  });
+
+  // 9. Theme toggle
+  $$("#themeSeg .seg-btn").forEach(b => b.addEventListener("click", () => {
+    applyTheme(b.dataset.theme);
+    localStorage.setItem(LS.THEME, b.dataset.theme);
+    $$("#themeSeg .seg-btn").forEach(x => x.classList.toggle("active", x === b));
+  }));
+  // reflect current theme in seg
+  $$("#themeSeg .seg-btn").forEach(b => b.classList.toggle("active", b.dataset.theme === (localStorage.getItem(LS.THEME) || "light")));
+
+  // 10. Output actions
+  $("#downloadBtn").addEventListener("click", downloadResult);
+  $("#copyBtn").addEventListener("click", copyResult);
+
+  // 11. Saved prompts + history initial render
+  renderPrompts();
+  renderHistory();
+}
+
+/* ---------------- Theme ---------------- */
+function applyTheme(t) {
+  document.documentElement.dataset.theme = t;
+}
+
+/* ---------------- Model picker ---------------- */
+function populateModelPicker() {
+  const sel = $("#modelSelect");
+  sel.innerHTML = "";
+  // Group by vendor for clarity
+  const byVendor = {};
+  for (const m of state.models) (byVendor[m.vendor] ||= []).push(m);
+  for (const vendor of Object.keys(byVendor)) {
+    const og = document.createElement("optgroup");
+    og.label = vendor;
+    for (const m of byVendor[vendor]) {
+      const opt = document.createElement("option");
+      opt.value = m.id;
+      opt.textContent = m.label + (m.modes === "generate" ? "  · text-to-image" : m.modes === "edit" ? "  · editing" : "  · both");
+      og.appendChild(opt);
+    }
+    sel.appendChild(og);
+  }
+
+  // Default model = flux.2-klein-4b (Edit mode default)
+  const remembered = localStorage.getItem(LS.LAST_MODEL);
+  const fallback   = state.models.find(m => m.id === "flux.2-klein-4b") ? "flux.2-klein-4b" : state.models[0]?.id;
+  selectModel(remembered && state.models.some(m => m.id === remembered) ? remembered : fallback);
+}
+
+function selectModel(id, userInitiated = false) {
+  const m = state.models.find(x => x.id === id);
+  if (!m) return;
+  state.model = m;
+  $("#modelSelect").value = id;
+  localStorage.setItem(LS.LAST_MODEL, id);
+
+  // Reflect default steps
+  const stepsEl = $("#steps");
+  stepsEl.min = 1;
+  stepsEl.max = m.maxSteps;
+  stepsEl.value = m.defaultSteps;
+  $("#stepsVal").textContent = m.defaultSteps;
+
+  // Meta line
+  $("#modelMeta").innerHTML = `
+    <span class="vendor-badge"><span class="vendor-dot" style="background:${m.accent}"></span>${m.vendor}</span>
+    <span>${m.description}</span>
+  `;
+
+  // Mode constraint based on model
+  if (m.modes === "generate" && state.mode === "edit") setMode("generate");
+  if (m.modes === "edit"     && state.mode === "generate") setMode("edit");
+  updateModeAvailability();
+
+  // refs hint
+  $("#refsHint").textContent = m.multiRef ? " — up to 4" : " — 1 reference";
+}
+
+function updateModeAvailability() {
+  const m = state.model; if (!m) return;
+  $$("#modeTabs .seg-btn").forEach(b => {
+    const wanted = b.dataset.mode;
+    const allowed = m.modes === "both" || m.modes === wanted;
+    b.disabled = !allowed;
+    b.style.opacity = allowed ? "" : ".4";
+    b.style.cursor = allowed ? "" : "not-allowed";
+    b.title = allowed ? "" : `${m.label} does not support this mode`;
+  });
+}
+
+/* ---------------- Mode (Edit / Generate) ---------------- */
+function setMode(mode) {
+  state.mode = mode;
+  $$("#modeTabs .seg-btn").forEach(b => b.classList.toggle("active", b.dataset.mode === mode));
+  $("#refsField").style.display = mode === "edit" ? "" : "none";
+  $(".runlbl").textContent = mode === "edit" ? "Edit image" : "Generate image";
+  $("#promptHint").textContent = mode === "edit"
+    ? "Describe how to transform the image(s) above."
+    : "Be specific about subject, lighting, style.";
+}
+
+/* ---------------- Reference images ---------------- */
+function setupDropzone() {
+  const dz = $("#dropzone");
+  const input = $("#refInput");
+  input.addEventListener("change", e => addFiles([...e.target.files]).then(() => input.value = ""));
+  ["dragenter", "dragover"].forEach(ev => dz.addEventListener(ev, e => {
+    e.preventDefault(); dz.classList.add("dragover");
+  }));
+  ["dragleave", "drop"].forEach(ev => dz.addEventListener(ev, e => {
+    e.preventDefault(); dz.classList.remove("dragover");
+  }));
+  dz.addEventListener("drop", e => {
+    const files = [...(e.dataTransfer?.files || [])].filter(f => f.type.startsWith("image/"));
+    addFiles(files);
+  });
+}
+async function addFiles(files) {
+  const m = state.model;
+  const max = m?.multiRef ? 4 : 1;
+  for (const f of files) {
+    if (state.refs.length >= max) {
+      showError(`${m.label} accepts up to ${max} reference image${max > 1 ? "s" : ""}.`);
+      break;
+    }
+    const dataUrl = await fileToDataUrl(f);
+    state.refs.push({ id: uid(), dataUrl, name: f.name });
+  }
+  renderRefs();
+}
+function renderRefs() {
+  const grid = $("#refsGrid");
+  grid.innerHTML = "";
+  for (const r of state.refs) {
+    const div = document.createElement("div");
+    div.className = "ref-tile";
+    div.innerHTML = `<img src="${r.dataUrl}" alt="" /><button class="x" title="Remove">×</button>`;
+    div.querySelector(".x").addEventListener("click", () => {
+      state.refs = state.refs.filter(x => x.id !== r.id);
+      renderRefs();
+    });
+    grid.appendChild(div);
+  }
+}
+function fileToDataUrl(f) {
+  return new Promise((res, rej) => {
+    const r = new FileReader();
+    r.onload = () => res(r.result);
+    r.onerror = rej;
+    r.readAsDataURL(f);
+  });
+}
+
+/* ---------------- Run ---------------- */
+async function run() {
+  hideError();
+  const m = state.model;
+  if (!m) return;
+
+  const prompt = $("#prompt").value.trim();
+  if (!prompt) return showError("Please enter a prompt.");
+
+  if (state.mode === "edit" && state.refs.length === 0) {
+    return showError("Add at least one reference image to edit, or switch to Generate.");
+  }
+
+  const key = $("#apiKey").value.trim();
+  if (!key && !state.serverHasKey) {
+    openDrawer("settings");
+    return showError("Please paste your NVIDIA API key in Settings.");
+  }
+
+  const [w, h] = $("#sizeSelect").value.split("x").map(Number);
+  const steps = Number($("#steps").value);
+  const seedRaw = $("#seed").value.trim();
+  const seed = seedRaw === "" ? undefined : Number(seedRaw);
+
+  const body = {
+    modelId: m.id,
+    prompt,
+    width: w,
+    height: h,
+    steps,
+    ...(Number.isFinite(seed) ? { seed } : {}),
+    ...(state.mode === "edit" ? { images: state.refs.map(r => r.dataUrl) } : {}),
+  };
+
+  setLoading(true);
+  try {
+    const headers = { "content-type": "application/json" };
+    if (key) headers["x-nvidia-api-key"] = key;
+
+    const r = await fetch("/api/generate", { method: "POST", headers, body: JSON.stringify(body) });
+    const data = await r.json();
+    if (!r.ok) throw new Error(data?.error || `HTTP ${r.status}`);
+    if (!Array.isArray(data.images) || data.images.length === 0) throw new Error("No image returned.");
+
+    showResult(data.images[0], {
+      prompt, model: m.label, mode: state.mode,
+      size: `${w}×${h}`, steps, seed, ms: data.ms,
+    });
+    addToHistory({
+      prompt, dataUrl: data.images[0],
+      model: m.id, mode: state.mode,
+      size: `${w}×${h}`, seed,
+    });
+  } catch (err) {
+    showError(err.message || String(err));
+  } finally {
+    setLoading(false);
+  }
+}
+
+function setLoading(loading) {
+  const btn = $("#runBtn");
+  btn.disabled = loading;
+  btn.querySelector(".spinner").hidden = !loading;
+  btn.querySelector(".runlbl").textContent = loading
+    ? (state.mode === "edit" ? "Editing…" : "Generating…")
+    : (state.mode === "edit" ? "Edit image" : "Generate image");
+  $("#loadingOverlay").hidden = !loading;
+  $("#loadingText").textContent = `Calling ${state.model?.label || "model"}…`;
+}
+
+function showResult(dataUrl, meta) {
+  state.lastResult = dataUrl;
+  $("#placeholder").hidden = true;
+  const img = $("#resultImg");
+  img.src = dataUrl;
+  img.hidden = false;
+  $("#outputTitle").textContent = meta.mode === "edit" ? "Edited image" : "Generated image";
+  $("#outputSub").textContent = meta.prompt.length > 90 ? meta.prompt.slice(0, 90) + "…" : meta.prompt;
+  $("#outputActions").hidden = false;
+  const m = $("#resultMeta");
+  m.hidden = false;
+  m.innerHTML = `
+    <span><b>${meta.model}</b></span>
+    <span>${meta.size}</span>
+    <span>${meta.steps} steps</span>
+    ${meta.seed != null ? `<span>seed ${meta.seed}</span>` : ""}
+    ${meta.ms ? `<span>${(meta.ms / 1000).toFixed(1)}s</span>` : ""}
+  `;
+}
+
+function downloadResult() {
+  if (!state.lastResult) return;
+  const a = document.createElement("a");
+  a.href = state.lastResult;
+  a.download = `nvidia-image-${Date.now()}.png`;
+  a.click();
+}
+async function copyResult() {
+  if (!state.lastResult) return;
+  try {
+    const blob = await (await fetch(state.lastResult)).blob();
+    await navigator.clipboard.write([new ClipboardItem({ [blob.type]: blob })]);
+    toast("Image copied to clipboard");
+  } catch {
+    toast("Copy failed — try Download instead");
+  }
+}
+
+/* ---------------- Saved prompts ---------------- */
+function savePrompt() {
+  const text = $("#prompt").value.trim();
+  if (!text) return showError("Type a prompt first.");
+  const all = readJSON(LS.PROMPTS, []);
+  if (all.some(p => p.text === text)) return toast("Already saved");
+  all.unshift({ id: uid(), text, createdAt: Date.now() });
+  localStorage.setItem(LS.PROMPTS, JSON.stringify(all));
+  toast("Prompt saved ⭐");
+  renderPrompts();
+}
+function renderPrompts() {
+  const q = ($("#promptSearch").value || "").toLowerCase();
+  const all = readJSON(LS.PROMPTS, []);
+  const list = all.filter(p => p.text.toLowerCase().includes(q));
+  $("#promptsCount").textContent = all.length;
+  $("#promptsEmpty").hidden = list.length > 0;
+  const ul = $("#promptList");
+  ul.innerHTML = "";
+  for (const p of list) {
+    const li = document.createElement("li");
+    li.className = "li";
+    li.innerHTML = `
+      <div class="li-title">${escapeHtml(p.text)}</div>
+      <div class="li-meta">
+        <span>${timeAgo(p.createdAt)}</span>
+        <span class="li-actions">
+          <button title="Use">↩ use</button>
+          <button title="Delete">🗑</button>
+        </span>
+      </div>`;
+    const [useBtn, delBtn] = li.querySelectorAll(".li-actions button");
+    useBtn.addEventListener("click", e => { e.stopPropagation(); usePrompt(p.text); });
+    delBtn.addEventListener("click", e => {
+      e.stopPropagation();
+      const next = readJSON(LS.PROMPTS, []).filter(x => x.id !== p.id);
+      localStorage.setItem(LS.PROMPTS, JSON.stringify(next));
+      renderPrompts();
+    });
+    li.addEventListener("click", () => usePrompt(p.text));
+    ul.appendChild(li);
+  }
+}
+function usePrompt(text) {
+  $("#prompt").value = text;
+  closeDrawer();
+  $("#prompt").focus();
+  toast("Prompt loaded");
+}
+
+/* ---------------- History ---------------- */
+function addToHistory(entry) {
+  let arr = readJSON(LS.HISTORY, []);
+  arr.unshift({ id: uid(), createdAt: Date.now(), ...entry });
+  arr = arr.slice(0, HISTORY_LIMIT);
+  try { localStorage.setItem(LS.HISTORY, JSON.stringify(arr)); }
+  catch { localStorage.setItem(LS.HISTORY, JSON.stringify(arr.slice(0, 10))); }
+  renderHistory();
+}
+function renderHistory() {
+  const arr = readJSON(LS.HISTORY, []);
+  $("#historyCount").textContent = arr.length;
+  $("#historyEmpty").hidden = arr.length > 0;
+  const ul = $("#historyList");
+  ul.innerHTML = "";
+  for (const h of arr) {
+    const li = document.createElement("li");
+    li.className = "li";
+    li.innerHTML = `
+      <img class="thumb" src="${h.dataUrl}" alt="" />
+      <div class="li-title">${escapeHtml(h.prompt)}</div>
+      <div class="li-meta">
+        <span>${h.mode}${h.size ? " · " + h.size : ""}</span>
+        <span class="li-actions">
+          <button title="Re-use prompt">↩</button>
+          <button title="Delete">🗑</button>
+        </span>
+      </div>`;
+    const [useBtn, delBtn] = li.querySelectorAll(".li-actions button");
+    useBtn.addEventListener("click", e => { e.stopPropagation(); usePrompt(h.prompt); });
+    delBtn.addEventListener("click", e => {
+      e.stopPropagation();
+      const next = readJSON(LS.HISTORY, []).filter(x => x.id !== h.id);
+      localStorage.setItem(LS.HISTORY, JSON.stringify(next));
+      renderHistory();
+    });
+    li.addEventListener("click", () => {
+      showResult(h.dataUrl, { prompt: h.prompt, model: h.model, mode: h.mode, size: h.size, steps: "?" });
+      closeDrawer();
+    });
+    ul.appendChild(li);
+  }
+}
+
+/* ---------------- Drawer ---------------- */
+function openDrawer(tab = "settings") {
+  $("#drawer").hidden = false;
+  showDrawerTab(tab);
+  document.body.style.overflow = "hidden";
+}
+function closeDrawer() {
+  $("#drawer").hidden = true;
+  document.body.style.overflow = "";
+}
+function showDrawerTab(tab) {
+  $$("#drawerTabs .seg-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === tab));
+  $$(".drawer-tab").forEach(s => s.classList.toggle("active", s.dataset.tab === tab));
+}
+
+/* ---------------- Utilities ---------------- */
+function showError(msg) {
+  const el = $("#errorBox");
+  el.textContent = msg;
+  el.hidden = false;
+}
+function hideError() { $("#errorBox").hidden = true; }
+
+function readJSON(k, fallback) {
+  try { return JSON.parse(localStorage.getItem(k)) ?? fallback; } catch { return fallback; }
+}
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+}
+function timeAgo(ts) {
+  const s = Math.round((Date.now() - ts) / 1000);
+  if (s < 60) return `${s}s ago`;
+  const m = Math.round(s / 60); if (m < 60) return `${m}m ago`;
+  const h = Math.round(m / 60); if (h < 24) return `${h}h ago`;
+  return `${Math.round(h / 24)}d ago`;
+}
+let toastT;
+function toast(msg) {
+  const el = $("#toast");
+  el.textContent = msg; el.hidden = false;
+  clearTimeout(toastT);
+  toastT = setTimeout(() => el.hidden = true, 1800);
+}

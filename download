@@ -1,0 +1,232 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>NVIDIA Image Studio</title>
+  <meta name="description" content="Generate and edit images with NVIDIA NIM models — FLUX.2 Klein, Qwen-Image, SD 3.5, FLUX.1 Kontext and more." />
+  <meta name="theme-color" content="#f8fafc" />
+  <link rel="icon" href="data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><defs><linearGradient id='g' x1='0' y1='0' x2='1' y2='1'><stop offset='0' stop-color='%2376b900'/><stop offset='1' stop-color='%230ea5e9'/></linearGradient></defs><rect rx='14' width='64' height='64' fill='url(%23g)'/><text x='50%25' y='58%25' text-anchor='middle' font-family='system-ui,sans-serif' font-size='38' font-weight='800' fill='white'>✦</text></svg>" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+
+<!-- ============ HEADER ============ -->
+<header class="topbar">
+  <div class="wrap topbar-inner">
+    <a class="brand" href="/">
+      <span class="brand-mark" aria-hidden="true">✦</span>
+      <span class="brand-text">
+        <strong>NVIDIA Image Studio</strong>
+        <small>FLUX · Qwen · Stable Diffusion · powered by NVIDIA NIM</small>
+      </span>
+    </a>
+    <nav class="top-actions">
+      <button class="btn ghost" id="openSettings" title="API key & preferences">⚙ Settings</button>
+      <button class="btn ghost" id="openLibrary" title="Saved prompts & history">★ Library</button>
+      <a class="btn ghost" target="_blank" rel="noopener" href="https://build.nvidia.com">Get API key ↗</a>
+    </nav>
+  </div>
+</header>
+
+<!-- ============ MAIN ============ -->
+<main class="wrap layout">
+
+  <!-- ===== LEFT: Controls ===== -->
+  <section class="card controls" aria-label="Controls">
+
+    <!-- Mode tabs -->
+    <div class="seg" role="tablist" id="modeTabs">
+      <button class="seg-btn active" role="tab" data-mode="edit">🖼  Edit image</button>
+      <button class="seg-btn" role="tab" data-mode="generate">🪄  Generate</button>
+    </div>
+
+    <!-- Model picker -->
+    <label class="field">
+      <span class="label">Model</span>
+      <div class="model-picker">
+        <select id="modelSelect" aria-label="Model"></select>
+        <div class="model-meta" id="modelMeta"></div>
+      </div>
+    </label>
+
+    <!-- Reference images (Edit mode) -->
+    <div class="field" id="refsField">
+      <span class="label">
+        Reference image<span id="refsHint" class="hint"> — up to 4</span>
+      </span>
+      <label class="dropzone" id="dropzone">
+        <input type="file" id="refInput" accept="image/png,image/jpeg,image/webp" multiple hidden />
+        <div class="dropzone-inner">
+          <div class="dz-icon" aria-hidden="true">📷</div>
+          <div><strong>Drop images here</strong> or <span class="link">click to upload</span></div>
+          <small class="hint">PNG / JPG / WebP · stored only in your browser</small>
+        </div>
+      </label>
+      <div class="refs-grid" id="refsGrid"></div>
+    </div>
+
+    <!-- Prompt -->
+    <label class="field">
+      <span class="label">Prompt</span>
+      <textarea id="prompt" rows="4" placeholder="Describe what to change (Edit) or create (Generate)…"></textarea>
+      <div class="row between">
+        <small class="hint" id="promptHint">Tip: be specific about subject, lighting, style.</small>
+        <button class="chip" id="savePromptBtn" title="Save prompt for later">⭐ Save</button>
+      </div>
+    </label>
+
+    <!-- Advanced -->
+    <details class="field advanced" id="advanced">
+      <summary>Advanced settings</summary>
+
+      <label class="field">
+        <span class="label">Aspect / Size</span>
+        <select id="sizeSelect">
+          <option value="1024x1024" selected>Square · 1024 × 1024</option>
+          <option value="1248x832">Landscape · 1248 × 832</option>
+          <option value="832x1248">Portrait · 832 × 1248</option>
+          <option value="1456x720">Wide · 1456 × 720</option>
+          <option value="720x1456">Tall · 720 × 1456</option>
+          <option value="1568x672">Ultra-wide · 1568 × 672</option>
+        </select>
+      </label>
+
+      <label class="field">
+        <span class="label">Steps <small class="hint" id="stepsVal">4</small></span>
+        <input type="range" id="steps" min="1" max="50" value="4" />
+      </label>
+
+      <label class="field">
+        <span class="label">Seed <small class="hint">(blank = random)</small></span>
+        <div class="row">
+          <input type="number" id="seed" placeholder="e.g. 42" />
+          <button class="btn ghost" id="randomSeed" type="button">🎲</button>
+        </div>
+      </label>
+    </details>
+
+    <!-- Run -->
+    <button class="btn primary big" id="runBtn">
+      <span class="runlbl">Generate image</span>
+      <span class="spinner" hidden></span>
+    </button>
+
+    <div id="errorBox" class="errorbox" hidden></div>
+  </section>
+
+  <!-- ===== RIGHT: Output ===== -->
+  <section class="card output" aria-label="Output">
+    <div class="output-head">
+      <div>
+        <h2 id="outputTitle">Your image will appear here</h2>
+        <small class="hint" id="outputSub">Pick a model on the left, write a prompt, and hit Generate.</small>
+      </div>
+      <div class="output-actions" id="outputActions" hidden>
+        <button class="btn ghost" id="downloadBtn">⬇ Download PNG</button>
+        <button class="btn ghost" id="copyBtn">📋 Copy image</button>
+      </div>
+    </div>
+
+    <div class="canvas" id="canvas">
+      <div class="placeholder" id="placeholder">
+        <div class="ph-art" aria-hidden="true">
+          <svg viewBox="0 0 200 140" width="180" height="126">
+            <defs>
+              <linearGradient id="ph" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0" stop-color="#bae6fd"/>
+                <stop offset="1" stop-color="#ddd6fe"/>
+              </linearGradient>
+            </defs>
+            <rect x="6" y="6" rx="10" width="188" height="128" fill="url(#ph)"/>
+            <circle cx="60" cy="60" r="14" fill="#fef3c7"/>
+            <path d="M20 120 L80 70 L120 100 L160 60 L188 90 L188 132 L20 132 Z" fill="#a7f3d0"/>
+          </svg>
+        </div>
+        <p>No image yet — your generation will appear right here.</p>
+      </div>
+      <img id="resultImg" alt="generated" hidden />
+      <div class="loading" id="loadingOverlay" hidden>
+        <div class="loader"></div>
+        <div class="loading-text" id="loadingText">Talking to NVIDIA…</div>
+      </div>
+    </div>
+
+    <div class="meta" id="resultMeta" hidden></div>
+  </section>
+</main>
+
+<!-- ============ FOOTER ============ -->
+<footer class="footer">
+  <div class="wrap footer-inner">
+    <span>Open source · runs on <strong>Cloudflare Pages Functions</strong> proxying NVIDIA NIM.</span>
+    <span class="hint">Your API key is held only in this browser (localStorage) or as a Pages env var. Never logged.</span>
+  </div>
+</footer>
+
+<!-- ============ DRAWER (Settings + Library) ============ -->
+<div class="drawer" id="drawer" hidden>
+  <div class="drawer-backdrop" data-close></div>
+  <aside class="drawer-panel" role="dialog" aria-label="Drawer">
+    <header class="drawer-head">
+      <div class="seg small" id="drawerTabs">
+        <button class="seg-btn active" data-tab="settings">⚙ Settings</button>
+        <button class="seg-btn" data-tab="prompts">⭐ Saved prompts <span class="badge" id="promptsCount">0</span></button>
+        <button class="seg-btn" data-tab="history">🕘 History <span class="badge" id="historyCount">0</span></button>
+      </div>
+      <button class="iconbtn" data-close aria-label="Close">×</button>
+    </header>
+
+    <!-- Settings tab -->
+    <section class="drawer-tab active" data-tab="settings">
+      <label class="field">
+        <span class="label">NVIDIA API key</span>
+        <div class="row">
+          <input type="password" id="apiKey" placeholder="nvapi-..." autocomplete="off" spellcheck="false" />
+          <button class="iconbtn" id="toggleKey" title="Show/hide">👁</button>
+        </div>
+        <small class="hint" id="keyHint">Stored only in this browser (localStorage). Sent only to your Cloudflare Function which forwards it to NVIDIA.</small>
+      </label>
+
+      <div class="callout">
+        <strong>Where to get one?</strong>
+        <ol>
+          <li>Visit <a href="https://build.nvidia.com" target="_blank" rel="noopener">build.nvidia.com</a> and sign in.</li>
+          <li>Open any model (e.g. FLUX.2 Klein) → click <em>Get API Key</em>.</li>
+          <li>Copy the <code>nvapi-…</code> key and paste it above.</li>
+        </ol>
+      </div>
+
+      <div class="field">
+        <span class="label">Theme</span>
+        <div class="seg small" id="themeSeg">
+          <button class="seg-btn active" data-theme="light">☀ Light</button>
+          <button class="seg-btn" data-theme="auto">🖥 Auto</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Saved prompts tab -->
+    <section class="drawer-tab" data-tab="prompts">
+      <input type="search" id="promptSearch" placeholder="Search saved prompts…" />
+      <ul class="list" id="promptList"></ul>
+      <p class="empty" id="promptsEmpty">No saved prompts yet. Compose one and click ⭐ Save.</p>
+    </section>
+
+    <!-- History tab -->
+    <section class="drawer-tab" data-tab="history">
+      <div class="row between">
+        <small class="hint">Last 30 generations stored in this browser.</small>
+        <button class="btn ghost small" id="clearHistory">Clear all</button>
+      </div>
+      <ul class="list grid" id="historyList"></ul>
+      <p class="empty" id="historyEmpty">No generations yet.</p>
+    </section>
+  </aside>
+</div>
+
+<div id="toast" class="toast" hidden></div>
+
+<script src="/app.js"></script>
+</body>
+</html>

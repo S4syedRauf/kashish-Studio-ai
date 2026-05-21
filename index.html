@@ -1,0 +1,21 @@
+// GET /api/models — returns the model registry (without secrets).
+// Also reports whether a server-side NVIDIA_API_KEY is configured so the UI
+// can hide the "paste your key" field when running on a private deployment.
+
+import { MODELS } from "../_models";
+
+export interface Env {
+  NVIDIA_API_KEY?: string;
+}
+
+export const onRequestGet: PagesFunction<Env> = ({ env }) => {
+  return new Response(
+    JSON.stringify({
+      serverHasKey: Boolean(env.NVIDIA_API_KEY && env.NVIDIA_API_KEY.length > 10),
+      models: MODELS.map(({ id, label, vendor, description, modes, defaultSteps, maxSteps, accent, multiRef }) => ({
+        id, label, vendor, description, modes, defaultSteps, maxSteps, accent, multiRef: !!multiRef,
+      })),
+    }),
+    { headers: { "content-type": "application/json", "cache-control": "no-store" } },
+  );
+};

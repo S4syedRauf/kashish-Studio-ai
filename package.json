@@ -1,0 +1,15 @@
+{
+  "name": "nvidia-image-studio",
+  "version": "1.0.0",
+  "description": "Cloudflare Pages app for image generation & editing across 7 NVIDIA NIM models (FLUX, Qwen, Stable Diffusion).",
+  "private": true,
+  "scripts": {
+    "dev":    "wrangler pages dev public --compatibility-date=2024-09-25",
+    "deploy": "wrangler pages deploy public --project-name=nvidia-image-studio --compatibility-date=2024-09-25"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20240909.0",
+    "typescript": "^5.5.4",
+    "wrangler": "^3.78.0"
+  }
+}
